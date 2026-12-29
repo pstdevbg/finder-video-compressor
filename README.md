@@ -4,6 +4,8 @@ Right-click a video in Finder on macOS and compress it to fit under 5, 10 or 20 
 
 It adds three Quick Actions, **Compress to 5mb**, **Compress to 10mb** and **Compress to 20mb**, which re-encode to AV1 with [ffmpeg](https://ffmpeg.org).
 
+<img src="docs/menu.png" width="690" alt="Finder's right-click menu with Services open, showing Compress to 10mb, Compress to 20mb and Compress to 5mb">
+
 ## Requirements
 
 - macOS (tested on macOS 27.3, Apple silicon)
