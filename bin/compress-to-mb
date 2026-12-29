@@ -1,0 +1,98 @@
+#!/bin/zsh
+# compress-to-mb MB FILE...      e.g. compress-to-mb 10 clip.mov
+# Re-encodes videos to AV1 so they fit under MB megabytes. The original is never modified.
+# Override: FFMPEG (path to ffmpeg)
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+setopt no_nomatch
+
+limit_mb=$1
+[[ $limit_mb == <1-> ]] || { print -u2 "usage: compress-to-mb MB FILE..."; exit 2 }
+shift
+limit=$(( limit_mb * 1000000 ))      # decimal MB: safe whether a site counts MB or MiB
+target=$(( limit * 95 / 100 ))       # headroom for container overhead and drift
+ff=$FFMPEG; [[ -n $ff ]] || ff=ffmpeg
+
+notify() {
+  print -r -- "$1: $2"
+  /usr/bin/osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 3 of a) subtitle (item 1 of a)' -e 'end run' -- "$1" "$2" "Compress to $limit_mb MB" >/dev/null 2>&1
+}
+
+if ! "$ff" -version >/dev/null 2>&1; then
+  notify "ffmpeg isn't working" "Run: brew install ffmpeg (or brew upgrade ffmpeg)"; exit 1
+fi
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+
+# encode SRC OUT VIDEO_KBPS
+encode() {
+  local src=$1 out=$2 kbps=$3
+  "$ff" -hide_banner -nostdin -loglevel error -y -i "$src" -map 0:V:0 -vf "$vf" -fpsmax $fps -pix_fmt $pix \
+    -c:v libsvtav1 -preset 6 -g 240 -b:v "$kbps"k $audio -sn -dn -map_metadata -1 -map_chapters -1 -movflags +faststart "$out"
+}
+
+process() {
+  local f=$1 name=$1:t
+  local size info hms dur total akbps vkbps h out try got label n
+  [[ -f $f ]] || { notify "$name" "Not a file"; return 1 }
+  size=$(/usr/bin/stat -f%z "$f")
+  if (( size <= limit )); then
+    notify "$name" "Already fits under $limit_mb MB, nothing to do"; return 0
+  fi
+
+  info=$("$ff" -hide_banner -nostdin -i "$f" 2>&1)
+  hms=$(print -r -- "$info" | sed -nE 's/^ *Duration: ([0-9:.]+),.*/\1/p' | head -1)
+  [[ -n $hms ]] || { notify "$name" "Couldn't read this video"; return 1 }
+  dur=$(print -r -- $hms | awk -F: '{print $1*3600+$2*60+$3}')
+  total=$(awk -v t=$target -v d=$dur 'BEGIN{ if (d<0.1) d=0.1; printf "%d", t*8/1000/d }')
+
+  if   (( total >= 1500 )); then akbps=128
+  elif (( total >= 600 ));  then akbps=96
+  elif (( total >= 250 ));  then akbps=64
+  else akbps=40; fi
+  if print -r -- "$info" | grep -q 'Stream #.*Audio:'; then
+    audio=(-map 0:a:0 -c:a aac -b:a "$akbps"k -ac 2)
+    (( akbps == 40 )) && audio=(-map 0:a:0 -c:a aac -b:a 40k -ac 1)
+  else
+    audio=(-an); akbps=0
+  fi
+  vkbps=$(( total - akbps ))
+  if (( vkbps < 80 )); then
+    notify "$name" "Too long to fit in $limit_mb MB. Trim it first."; return 1
+  fi
+  (( vkbps > 40000 )) && vkbps=40000
+
+  # Fewer pixels look better than starved pixels. h is the short side; never upscaled.
+  if   (( vkbps >= 9000 )); then h=2160
+  elif (( vkbps >= 4500 )); then h=1440
+  elif (( vkbps >= 1500 )); then h=1080
+  elif (( vkbps >= 600 ));  then h=720
+  elif (( vkbps >= 250 ));  then h=480
+  else h=360; fi
+  fps=60; (( vkbps < 2500 )) && fps=30
+  vf="scale=w='if(gt(iw,ih),-2,trunc(min(iw,$h)/2)*2)':h='if(gt(iw,ih),trunc(min(ih,$h)/2)*2,-2)'"
+  pix=yuv420p
+  print -r -- "$info" | grep 'Video:' | grep -qE 'smpte2084|arib-std-b67' && pix=yuv420p10le
+
+  notify "$name" "Compressing..."
+  for try in 1 2 3 4; do
+    if ! encode "$f" "$tmp/out.mp4" $vkbps 2>"$tmp/err"; then
+      cat "$tmp/err" >&2
+      notify "$name" "Failed: $(grep -v '^Svt' "$tmp/err" | tail -1 | cut -c1-150)"; return 1
+    fi
+    got=$(/usr/bin/stat -f%z "$tmp/out.mp4")
+    (( got <= limit )) && break
+    vkbps=$(( vkbps * target / got * 97 / 100 ))
+  done
+  (( got <= limit )) || { notify "$name" "Couldn't get it under $limit_mb MB"; return 1 }
+
+  out="$f:r ($limit_mb""MB).mp4"; n=2
+  while [[ -e $out ]]; do out="$f:r ($limit_mb""MB $n).mp4"; (( n++ )); done
+  mv -n "$tmp/out.mp4" "$out" || { notify "$name" "Couldn't save next to the original"; return 1 }
+  notify "$name" "Done: $(awk -v a=$size -v b=$got 'BEGIN{printf "%.1f MB to %.1f MB", a/1e6, b/1e6}')"
+}
+
+rc=0
+for f in "$@"; do process "$f" || rc=1; done
+exit $rc
